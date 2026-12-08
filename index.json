@@ -2012,7 +2012,7 @@
     },
     {
       "name": "perforce",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "description": "Inspect workspace changes, open files for edit, and organize pending changelists.",
       "permissions": [
         "files",
@@ -2117,9 +2117,9 @@
         ]
       },
       "runtime": "uv",
-      "archive": "https://raw.githubusercontent.com/Lee-xeo/cage-plugins/main/dist/perforce-0.1.0.tar.gz",
-      "sha256": "1af34d53ce48245ca5ddd11d9d8e79b65849c11f0a948ab73b99efefe0dbfec4",
-      "bytes": 7891
+      "archive": "https://raw.githubusercontent.com/Lee-xeo/cage-plugins/main/dist/perforce-0.1.1.tar.gz",
+      "sha256": "0ce352120634030963ad7a686d1643dac3eaaae1d61914e8649bd535c15e76bd",
+      "bytes": 9004
     },
     {
       "name": "powerpoint-slides",
