@@ -1,4 +1,5 @@
 import io
+import ipaddress
 import json
 import marshal
 import ntpath
@@ -21,6 +22,13 @@ ChangeNumber = Annotated[int, Field(gt=0, le=2_147_483_647)]
 ResultLimit = Annotated[int, Field(ge=1, le=100)]
 MAX_DIFF_CHARS = 48_000
 DIFF_SETTINGS = ("P4DIFF", "P4DIFFUNICODE", "DIFF", "SHELL")
+DEFAULT_P4PORT = "perforce:1666"
+NETWORK_PORT = re.compile(
+    r"(?:(?P<protocol>(?:tcp|ssl)(?:4|6|46|64)?):)?"
+    r"(?:(?P<host>\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9.-]+):)?"
+    r"(?P<port>[0-9]{1,5})"
+)
+HOST_LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 
 
 def project_directory(argv: list[str]) -> Path:
@@ -43,28 +51,39 @@ def project_directory(argv: list[str]) -> Path:
 
 def p4_executable() -> Path:
     # An explicit executable path avoids Windows' implicit working-directory search.
-    ignored = {Path.cwd().resolve(), project}
+    cwd = Path.cwd().resolve()
+    restricted = (project, Path(__file__).resolve().parent)
     for entry in os.get_exec_path():
         directory = Path(entry.strip('"'))
         if not directory.is_absolute():
             continue
         try:
-            directory = directory.resolve()
-            if directory not in ignored and (directory / "p4.exe").is_file():
-                return directory / "p4.exe"
+            lexical = Path(os.path.abspath(directory))
+            directory = directory.resolve(strict=True)
+            if directory == cwd or any(
+                path.is_relative_to(root) for path in (lexical, directory) for root in restricted
+            ):
+                continue
+            candidate = (directory / "p4.exe").resolve(strict=True)
+            if candidate.is_file() and candidate.parent != cwd and not any(
+                candidate.is_relative_to(root) for root in restricted
+            ):
+                return candidate
         except (OSError, RuntimeError, ValueError):
             continue
     raise ToolError("Perforce CLI (p4.exe) was not found in an absolute PATH directory.")
 
 
-def p4_process(*args: str, data: bytes = b"", timeout: int = 35) -> subprocess.CompletedProcess:
+def p4_process(
+    *args: str, port: str = DEFAULT_P4PORT, data: bytes = b"", timeout: int = 35
+) -> subprocess.CompletedProcess:
     executable = p4_executable()
     env = os.environ.copy()
     env.pop("DIFF", None)
     env.pop("SHELL", None)
     try:
         return subprocess.run(
-            [str(executable), "--aliases=off", "-L", "en", "-d", str(project), *args],
+            [str(executable), "--aliases=off", "-L", "en", "-d", str(project), "-p", port, *args],
             cwd=project,
             env=env,
             input=data,
@@ -78,7 +97,37 @@ def p4_process(*args: str, data: bytes = b"", timeout: int = 35) -> subprocess.C
         raise ToolError("Could not start p4. Check the project directory and Perforce CLI.") from error
 
 
-def run_p4(*args: str, client: str | None = None, form: dict[str, str] | None = None) -> list[dict]:
+def network_port() -> str:
+    # This is a local query. The CLI override does not change what "set" reports.
+    setting = p4_process("set", "-q", "P4PORT", timeout=5)
+    lines = setting.stdout.splitlines()
+    if setting.returncode or setting.stderr or len(lines) > 1:
+        raise ToolError("Could not verify the Perforce server address.")
+    if not lines:
+        return DEFAULT_P4PORT
+    name, separator, value = lines[0].partition(b"=")
+    if name.upper() != b"P4PORT" or not separator:
+        raise ToolError("Could not verify the Perforce server address.")
+    address = value.decode("ascii", errors="replace")
+    match = NETWORK_PORT.fullmatch(address) if len(address) <= 265 else None
+    invalid = "P4PORT must select a TCP or SSL Perforce server with a numeric port."
+    if match is None or not 1 <= int(match["port"]) <= 65535:
+        raise ToolError(invalid)
+    host = match["host"]
+    if host and host.startswith("["):
+        try:
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError:
+            raise ToolError(invalid) from None
+    elif host and (
+        (host.lower() in ("rsh", "jsh") and not match["protocol"])
+        or not all(HOST_LABEL.fullmatch(label) for label in host.removesuffix(".").split("."))
+    ):
+        raise ToolError(invalid)
+    return address if match["protocol"] else "tcp:" + address
+
+
+def run_p4(*args: str, port: str, client: str | None = None, form: dict[str, str] | None = None) -> list[dict]:
     # JSON is output-only. The CLI's marshalled mode can receive a form on stdin.
     flags = ["-G"] if form is not None else ["-Mj", "-ztag"]
     if client:
@@ -86,7 +135,7 @@ def run_p4(*args: str, client: str | None = None, form: dict[str, str] | None = 
     data = b""
     if form is not None:
         data = marshal.dumps({key.encode(): value.encode() for key, value in form.items()}, 0)
-    result = p4_process(*flags, *args, data=data)
+    result = p4_process(*flags, *args, port=port, data=data)
     try:
         if form is None:
             rows = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
@@ -147,23 +196,31 @@ def has_project_mapping(mappings: list[dict]) -> bool:
     return False
 
 
-def workspace() -> tuple[str, str, str]:
+def workspace() -> tuple[str, str, str, str]:
     if not project.is_dir():
         raise ToolError("Open a local directory mapped to a Perforce workspace.")
-    info = next((row for row in run_p4("info") if row.get("clientName")), {})
+    port = network_port()
+    info = next((row for row in run_p4("info", port=port) if row.get("clientName")), {})
     client, root, user = (info.get(key, "") for key in ("clientName", "clientRoot", "userName"))
     if not client or client == "*unknown*" or not root or not user:
         raise ToolError("The local Perforce configuration does not select a valid workspace.")
-    if not project.is_relative_to(Path(root).resolve()):
+    try:
+        client_root = Path(root)
+        if not client_root.is_absolute():
+            raise ValueError
+        client_root = client_root.resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        raise ToolError("Perforce returned an invalid workspace directory.") from None
+    if not project.is_relative_to(client_root):
         raise ToolError("Open a directory inside the Perforce workspace selected by the local configuration.")
     scope = file_spec(project).rstrip("\\/") + os.sep + "..."
-    mappings = run_p4("where", scope, client=client)
+    mappings = run_p4("where", scope, port=port, client=client)
     if not has_project_mapping(mappings):
         raise ToolError("The open project directory has no files mapped by the active Perforce client.")
-    return client, user, scope
+    return client, user, scope, port
 
 
-def local_file(path: str, client: str, needs_file: bool = True) -> str:
+def local_file(path: str, client: str, port: str, needs_file: bool = True) -> str:
     relative = Path(path)
     if (
         not relative.parts or relative.anchor or ".." in relative.parts
@@ -180,32 +237,33 @@ def local_file(path: str, client: str, needs_file: bool = True) -> str:
     if absolute.is_dir() or (needs_file and not absolute.is_file()):
         raise ToolError("Specify an existing local file." if needs_file else "Specify a file, not a directory.")
     spec = file_spec(absolute)
-    mappings = run_p4("where", spec, client=client)
+    mappings = run_p4("where", spec, port=port, client=client)
     if not mappings or not mappings[-1].get("path") or "unmap" in mappings[-1]:
         raise ToolError("The file is not mapped in the active Perforce client.")
     return spec
 
 
-def require_pending(change: int, client: str, user: str) -> None:
-    form = next((row for row in run_p4("change", "-o", str(change), client=client) if row.get("Change")), {})
+def require_pending(change: int, client: str, user: str, port: str) -> None:
+    rows = run_p4("change", "-o", str(change), port=port, client=client)
+    form = next((row for row in rows if row.get("Change")), {})
     if (form.get("Status"), form.get("Client"), form.get("User")) != ("pending", client, user):
         raise ToolError("Select a pending changelist owned by the current Perforce user and client.")
 
 
-def opened_record(spec: str, client: str) -> dict:
-    rows = run_p4("opened", "-m", "1", spec, client=client)
+def opened_record(spec: str, client: str, port: str) -> dict:
+    rows = run_p4("opened", "-m", "1", spec, port=port, client=client)
     return next((row for row in rows if row.get("depotFile") and row.get("action")), {})
 
 
 @server.tool()
 def p4_opened(change: ChangeNumber | None = None, limit: ResultLimit = 50) -> dict:
     """List files opened for change under the current project directory."""
-    client, user, scope = workspace()
+    client, user, scope, port = workspace()
     args = ["opened", "-m", str(limit)]
     if change is not None:
-        require_pending(change, client, user)
+        require_pending(change, client, user, port)
         args.extend(("-c", str(change)))
-    rows = run_p4(*args, scope, client=client)
+    rows = run_p4(*args, scope, port=port, client=client)
     files = [
         {key: row[key] for key in ("depotFile", "action", "change", "type") if key in row}
         for row in rows
@@ -217,8 +275,8 @@ def p4_opened(change: ChangeNumber | None = None, limit: ResultLimit = 50) -> di
 @server.tool()
 def p4_pending_changes(limit: ResultLimit = 25) -> dict:
     """List pending changelists owned by the active Perforce user and client."""
-    client, user, _ = workspace()
-    rows = run_p4("changes", "-s", "pending", "-c", client, "-u", user, "-m", str(limit), client=client)
+    client, user, _, port = workspace()
+    rows = run_p4("changes", "-s", "pending", "-c", client, "-u", user, "-m", str(limit), port=port, client=client)
     changes = [
         {key: row[key] for key in ("change", "desc", "time") if key in row}
         for row in rows
@@ -244,20 +302,23 @@ def require_builtin_diff() -> None:
 @server.tool()
 def p4_diff(path: Annotated[str, Field(description="File path relative to the open project directory.")]) -> dict:
     """Compare one local file with its last synced Perforce revision."""
-    client, _, _ = workspace()
-    spec = local_file(path, client)
+    client, _, _, port = workspace()
+    spec = local_file(path, client, port)
     require_builtin_diff()
-    rows = run_p4("diff", "-f", "-du", spec, client=client)
+    rows = run_p4("diff", "-f", "-du", spec, port=port, client=client)
     parts = []
     warned = False
     for row in rows:
-        if row.get("code") == "error" or (row.get("severity") or 0) > 0:
+        code, data, depot_file = row.get("code"), row.get("data"), row.get("depotFile")
+        if (row.get("severity") or 0) > 0 or "level" in row:
             warned = True
-            continue
-        if row.get("data"):
-            parts.append(row["data"].rstrip("\r\n"))
-        elif row.get("depotFile"):
-            parts.append(f"==== {row['depotFile']} ====")
+        elif isinstance(data, str) and (code == "text" or row.keys() == {"data"}):
+            # Some versions emit a text record as a bare "data" field in -Mj.
+            parts.append(data.rstrip("\r\n"))
+        elif code in (None, "stat") and isinstance(depot_file, str) and depot_file.startswith("//"):
+            parts.append(f"==== {depot_file} ====")
+        else:
+            warned = True
     diff = "\n".join(parts)
     result = {"diff": diff[:MAX_DIFF_CHARS], "truncated": len(diff) > MAX_DIFF_CHARS}
     if warned:
@@ -271,14 +332,14 @@ def p4_edit(
     change: ChangeNumber | None = None,
 ) -> dict:
     """Open one existing file for edit in a pending changelist."""
-    client, user, _ = workspace()
-    spec = local_file(path, client)
+    client, user, _, port = workspace()
+    spec = local_file(path, client, port)
     args = ["edit"]
     if change is not None:
-        require_pending(change, client, user)
+        require_pending(change, client, user, port)
         args.extend(("-c", str(change)))
-    run_p4(*args, spec, client=client)
-    record = opened_record(spec, client)
+    run_p4(*args, spec, port=port, client=client)
+    record = opened_record(spec, client, port)
     if record.get("action") != "edit":
         raise ToolError("Perforce did not confirm the file was opened for edit. Inspect the opened files.")
     opened_change = record.get("change")
@@ -292,7 +353,7 @@ def p4_edit(
 @server.tool()
 def p4_create_change(description: Annotated[str, Field(min_length=1, max_length=1000)]) -> dict:
     """Create an empty pending changelist for the current Perforce workspace."""
-    client, user, _ = workspace()
+    client, user, _, port = workspace()
     text = description.strip()
     if not text or any(ord(char) < 32 and char not in "\t\n\r" for char in text):
         raise ToolError("Provide a nonempty changelist description using plain text.")
@@ -303,7 +364,7 @@ def p4_create_change(description: Annotated[str, Field(min_length=1, max_length=
         "Description": text,
         "Files": "",
     }
-    rows = run_p4("change", "-i", client=client, form=form)
+    rows = run_p4("change", "-i", port=port, client=client, form=form)
     for row in rows:
         match = re.search(r"\bChange (\d+) created\b", row.get("data") or "")
         if match:
@@ -317,11 +378,11 @@ def p4_move_to_change(
     change: ChangeNumber,
 ) -> dict:
     """Move one opened file to a pending changelist in the current workspace."""
-    client, user, _ = workspace()
-    spec = local_file(path, client, needs_file=False)
-    require_pending(change, client, user)
-    run_p4("reopen", "-c", str(change), spec, client=client)
-    if opened_record(spec, client).get("change") != str(change):
+    client, user, _, port = workspace()
+    spec = local_file(path, client, port, needs_file=False)
+    require_pending(change, client, user, port)
+    run_p4("reopen", "-c", str(change), spec, port=port, client=client)
+    if opened_record(spec, client, port).get("change") != str(change):
         raise ToolError("Perforce did not confirm the move. Inspect the opened files.")
     return {"path": path, "change": change, "moved": True}
 
